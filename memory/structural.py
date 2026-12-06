@@ -130,6 +130,32 @@ def extract_symbols(source: bytes, relpath: str, *, tree=None) -> list[Symbol]:
                     end_column=def_node.end_point[1] + 1,
                 )
             )
+    for child in tree.root_node.children:
+        if child.type != "expression_statement" or not child.named_children:
+            continue
+        stmt = child.named_children[0]
+        if stmt.type != "assignment":
+            continue
+        left = stmt.child_by_field_name("left")
+        if left is None or left.type != "identifier":
+            continue
+        name = _text(left, source)
+        if not (name.isupper() and any(ch.isalpha() for ch in name)):
+            continue
+        line = left.start_point[0] + 1
+        signature = lines[left.start_point[0]].strip()[:200] if lines else ""
+        found.append(
+            Symbol(
+                name=name,
+                kind="constant",
+                file=relpath,
+                line=line,
+                end_line=stmt.end_point[0] + 1,
+                signature=signature,
+                column=left.start_point[1] + 1,
+                end_column=stmt.end_point[1] + 1,
+            )
+        )
     return found
 
 
@@ -171,7 +197,7 @@ def extract_imports(source: bytes, relpath: str, *, tree=None) -> list[ImportEdg
 
 
 INDEX_VERSION = "trace-entity-graph-4"
-PARSER_VERSION = 4
+PARSER_VERSION = 5
 CODE_SUFFIXES = (".py", *web_structure.WEB_SUFFIXES)
 
 

@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS graph_nodes (
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_parent ON graph_nodes(parent_id, kind, name, id);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_name ON graph_nodes(name, path, line, id);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_qualified ON graph_nodes(qualified_name, path, line, id);
+CREATE INDEX IF NOT EXISTS idx_graph_nodes_path_line_name ON graph_nodes(path, line, name);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_path ON graph_nodes(path, kind, id);
 CREATE TABLE IF NOT EXISTS graph_edges (
     id TEXT PRIMARY KEY NOT NULL,

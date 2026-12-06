@@ -44,9 +44,19 @@ def regular_file(root: Path, name: str) -> os.stat_result | None:
     return None
 
 
+def _in_git_repo(root: Path) -> bool:
+    if not any((directory / ".git").exists() for directory in (root, *root.parents)):
+        return False
+    try:
+        local_git(root, "rev-parse", "--show-toplevel")
+        return True
+    except ValueError:
+        return False
+
+
 def inventory(root: Path, source_suffixes: tuple[str, ...] | None = None) -> dict[str, os.stat_result]:
     """Use Git's visible files where available and prune ignored directories in plain folders."""
-    if any((directory / ".git").exists() for directory in (root, *root.parents)):
+    if _in_git_repo(root):
         try:
             names = local_git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".")
         except ValueError as exc:

@@ -1,5 +1,6 @@
 """Optional offline MiniLM retrieval over derived vectors in the project database."""
 
+from collections import OrderedDict
 from functools import lru_cache
 from dataclasses import dataclass
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 from tempfile import TemporaryDirectory
+import threading
 
 from memory import episodic, lookup, redact
 
@@ -217,11 +219,61 @@ def rebuild(conn, project):
     }
 
 
-def _rank(conn, query, kind, scope="all"):
-    if lookup.EXACT_QUERY.search(query) or len(re.findall(r"\w+", query)) < 2:
-        return [], "lexical (exact lookup)"
+_QUERY_CACHE_MAX = 256
+_QUERY_CACHE: OrderedDict[tuple[str, str], object] = OrderedDict()
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_CACHE_HITS = 0
+_QUERY_CACHE_MISSES = 0
+
+
+def clear_query_cache():
+    global _QUERY_CACHE_HITS, _QUERY_CACHE_MISSES
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE.clear()
+        _QUERY_CACHE_HITS = 0
+        _QUERY_CACHE_MISSES = 0
+
+
+def query_cache_info():
+    with _QUERY_CACHE_LOCK:
+        return {"hits": _QUERY_CACHE_HITS, "misses": _QUERY_CACHE_MISSES, "size": len(_QUERY_CACHE)}
+
+
+def _cached_query_embedding(model_key: str, text: str, model):
+    global _QUERY_CACHE_HITS, _QUERY_CACHE_MISSES
+    key = (model_key, text)
+    with _QUERY_CACHE_LOCK:
+        if key in _QUERY_CACHE:
+            _QUERY_CACHE_HITS += 1
+            _QUERY_CACHE.move_to_end(key)
+            return _QUERY_CACHE[key]
+        _QUERY_CACHE_MISSES += 1
+    vec = model.encode([text])[0].copy()
+    vec.setflags(write=False)
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE[key] = vec
+        _QUERY_CACHE.move_to_end(key)
+        if len(_QUERY_CACHE) > _QUERY_CACHE_MAX:
+            _QUERY_CACHE.popitem(last=False)
+    return vec
+
+
+def _is_exact_only_query(query: str) -> bool:
+    words = re.findall(r"\w+", query)
+    if len(words) < 2:
+        return True
+    # Multi-word natural-language questions that mention a camelCase/snake_case identifier
+    # should still use hybrid search; only single-token or explicit FTS/selector queries bypass it.
+    if re.search(r'["*:/\\]|\b(?:AND|OR|NOT)\b', query):
+        return True
+    return len(words) <= 2 and bool(lookup.EXACT_QUERY.search(query))
+
+
+def _rank(conn, query, kind, scope="all", limit=12, return_scores=False):
+    if _is_exact_only_query(query):
+        return ([], "lexical (exact lookup)") if not return_scores else ([], "lexical (exact lookup)", {})
     if not _table_exists(conn):
-        return [], "lexical (semantic index unavailable)"
+        return ([], "lexical (semantic index unavailable)") if not return_scores else ([], "lexical (semantic index unavailable)", {})
     spec, _ = _spec(kind)
     if kind == "code":
         sql = lookup.CODE_ROWS + (
@@ -238,7 +290,7 @@ def _rank(conn, query, kind, scope="all"):
     sql = sql.replace("SELECT ", "SELECT v.vector AS embedding, ", 1)
     rows = conn.execute(sql, parameters).fetchall()
     if not rows:
-        return [], "lexical (semantic index has no current candidates)"
+        return ([], "lexical (semantic index has no current candidates)") if not return_scores else ([], "lexical (semantic index has no current candidates)", {})
     try:
         model = _model(kind)
         np = model.np
@@ -246,20 +298,53 @@ def _rank(conn, query, kind, scope="all"):
             row for row in rows if isinstance(row["embedding"], bytes) and len(row["embedding"]) == spec.dimension * 4
         ]
         matrix = np.frombuffer(b"".join(row["embedding"] for row in valid), dtype="<f4").reshape((-1, spec.dimension))
-        scores = matrix @ model.encode([spec.query_prefix + redact.redact_text(query[:512])])[0]
+        model_key = f"{spec.version}:{getattr(model, 'cache_key', type(model).__qualname__)}"
+        scores = matrix @ _cached_query_embedding(model_key, spec.query_prefix + redact.redact_text(query[:512]), model)
     except Exception:
         # Explicit queries stay usable when the optional model or native runtime is unavailable.
-        return [], "lexical (local model unavailable)"
+        return ([], "lexical (local model unavailable)") if not return_scores else ([], "lexical (local model unavailable)", {})
     ranked = sorted(
         ((float(score), row) for score, row in zip(scores, valid, strict=True) if score >= MIN_SIMILARITY[kind]),
         key=lambda item: (-item[0], str(item[1]["id"])),
     )
-    return [row for _, row in ranked[:12]], "hybrid"
+    top = ranked[:limit]
+    if return_scores:
+        return [row for _, row in top], "hybrid", {row["id"]: score for score, row in top}
+    return [row for _, row in top], "hybrid"
 
 
-def rank_code(conn, query, lexical, scope):
-    semantic, mode = _rank(conn, query, "code", scope)
-    return lookup.fuse((lexical, 0.4), (semantic, 0.6)), mode
+def rank_code(conn, query, lexical, scope, *, weights=(0.4, 0.6), limit=12, k=10):
+    semantic_rows, mode = _rank(conn, query, "code", scope, limit=limit)
+    return lookup.fuse((lexical, weights[0]), (semantic_rows, weights[1]), k=k), mode
+
+
+def rank_code_scored(conn, query, lexical, scope, *, weights=(0.45, 0.55), limit=20, overlap_bonus=0.1):
+    """Score-aware hybrid reranker combining min-max normalized lexical rank and cosine similarity."""
+    semantic_rows, mode, sim_scores = _rank(conn, query, "code", scope, limit=limit, return_scores=True)
+    if not semantic_rows:
+        return lexical, mode
+    lex_scores = {}
+    n_lex = len(lexical)
+    for idx, row in enumerate(lexical):
+        lex_scores[row["id"]] = (n_lex - idx) / n_lex if n_lex else 0.0
+    max_sim = max(sim_scores.values()) if sim_scores else 1.0
+    min_sim = min(sim_scores.values()) if sim_scores else 0.0
+    span = max(max_sim - min_sim, 1e-6)
+    norm_sim = {k: (v - min_sim) / span for k, v in sim_scores.items()}
+
+    candidates = {}
+    for row in lexical:
+        candidates[row["id"]] = row
+    for row in semantic_rows:
+        candidates.setdefault(row["id"], row)
+
+    combined = {}
+    for cid in candidates:
+        l_s = lex_scores.get(cid, 0.0)
+        v_s = norm_sim.get(cid, 0.0)
+        bonus = overlap_bonus if (cid in lex_scores and cid in norm_sim) else 0.0
+        combined[cid] = weights[0] * l_s + weights[1] * v_s + bonus
+    return [candidates[cid] for cid in sorted(combined, key=combined.__getitem__, reverse=True)], mode
 
 
 def rank_events(conn, query, event_ids):

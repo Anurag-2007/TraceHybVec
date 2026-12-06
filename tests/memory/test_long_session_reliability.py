@@ -1013,12 +1013,9 @@ def test_capture_recovers_after_crash(live_service):
     assert service._read_status()["status"] == "running"
 
     # Crash (or reboot): the monitor dies without its shutdown path.
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(started["pid"])], capture_output=True)
-    else:
-        import os
-        import signal
-        os.kill(started["pid"], signal.SIGKILL)
+    import os
+    import signal
+    os.kill(started["pid"], signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
     assert service._wait_for_exit(started["pid"])
     oc.user_turn(sid, "written while capture was down")
 

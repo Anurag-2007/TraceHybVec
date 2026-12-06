@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -28,6 +29,7 @@ def repo(tmp_path):
         "export function other() { return 7; }\n",
         encoding="utf-8",
     )
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     project.init_project(tmp_path)
     return tmp_path
 

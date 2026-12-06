@@ -905,3 +905,12 @@ The MIT license covers the TRACE software. The project name, tagline,
 and any logos are not a grant of endorsement: forks and derivatives
 should avoid implying affiliation with the TRACE maintainers. No
 trademark registration is claimed.
+
+## Hybrid Search (FTS5 + MiniLM ONNX) & Release Notes (v0.1.1)
+
+- **Architecture**: Exact symbol queries bypass semantic search (`exact_nodes`). Open-ended queries combine SQLite FTS5 (`body_nodes` + `lexical_nodes` with stop-word filtering and `idx_graph_nodes_path_line_name`) and MiniLM ONNX vector similarity (`semantic._rank` with bounded thread-safe `_QUERY_CACHE`) via Reciprocal Rank Fusion (`lookup.fuse`).
+- **Benchmark (504 AST functions, 60 queries × 5 paired trials)**:
+  - `FTS-only`: Recall@3 `0.70`, MRR `0.62`, ColdAvg `5.65 ms`, WarmAvg `6.23 ms`
+  - `Vec-only`: Recall@3 `0.50`, MRR `0.43`, ColdAvg `25.46 ms`, WarmAvg `13.44 ms`
+  - `Hybrid Exp-B (depth=20)`: **Recall@3 `0.80`, Recall@5 `0.83`, MRR `0.71`, P@3 `0.36`**, ColdAvg `27.54 ms` (p95 `56.95 ms`), WarmAvg `21.48 ms` (p95 `43.92 ms`)
+- **Windows Sandbox Test Notes**: In restricted Windows AppContainer environments, `git clone`/`git fetch` (MSYS2 `sh.exe` `0xC0000022`) and symlink/`os.link` (`WinError 5`) tests fail due to OS sandbox privileges rather than TRACE code regressions.

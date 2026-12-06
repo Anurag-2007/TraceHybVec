@@ -24,7 +24,7 @@ _TEST_PATH = """(
 SCOPE_FILTERS = {"code": "NOT " + _TEST_PATH, "tests": _TEST_PATH, "all": "1"}
 _DECLARATION_QUERY = re.compile(r"\b(type|interface|enum|constant|variable|option|flag|property)s?\b", re.I)
 _EXECUTABLE = (
-    "n.kind IN ('class','function','method') AND NOT EXISTS (SELECT 1 FROM graph_nodes p "
+    "n.kind IN ('class','function','method','constant') AND NOT EXISTS (SELECT 1 FROM graph_nodes p "
     "WHERE p.id=n.parent_id AND p.kind IN ('function','method'))"
 )
 
@@ -51,10 +51,13 @@ def exact_nodes(conn, selector):
 
 
 def lexical_nodes(conn, query, limit, scope):
-    terms = re.findall(r"[\w]+", query)
-    if not terms:
+    raw_terms = re.findall(r"[\w]+", query)
+    if not raw_terms:
         return []
-    match = " OR ".join(store.fts_query(term) for term in dict.fromkeys(terms[:16]) if term not in ("AND", "OR", "NOT"))
+    stop = store._QUERY_STOP | _CODE_STOP
+    filtered = [t for t in dict.fromkeys(raw_terms) if t not in ("AND", "OR", "NOT") and len(t) > 2 and t.casefold() not in stop]
+    terms = filtered or [t for t in dict.fromkeys(raw_terms) if t not in ("AND", "OR", "NOT")]
+    match = " OR ".join(store.fts_query(term) for term in terms[:16])
     if not match:
         return []
     return conn.execute(
@@ -161,13 +164,13 @@ def body_nodes(conn, query, scope):
     ).fetchall()
 
 
-def fuse(*channels):
+def fuse(*channels, k=10):
     scores, rows = {}, {}
     for candidates, weight in channels:
         for rank, row in enumerate(candidates, 1):
             key = row["id"]
             rows.setdefault(key, row)
-            scores[key] = scores.get(key, 0.0) + weight / (10 + rank)
+            scores[key] = scores.get(key, 0.0) + weight / (k + rank)
     return [rows[key] for key in sorted(scores, key=scores.__getitem__, reverse=True)]
 
 
